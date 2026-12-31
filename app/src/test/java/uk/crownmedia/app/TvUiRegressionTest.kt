@@ -52,6 +52,7 @@ import uk.crownmedia.data.xtream.XtreamItem
 import uk.crownmedia.data.xtream.XtreamCategory
 import uk.crownmedia.data.xtream.XtreamSeriesDetails
 import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28], qualifiers = "w960dp-h540dp-television-xhdpi")
@@ -334,6 +335,9 @@ class TvUiRegressionTest {
         assertTrue(search.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_DOWN)))
         assertTrue(categorySearch.hasFocus())
         assertTrue(categorySearch.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_DOWN)))
+        val firstJump = activity.findViewById<View>(R.id.category_first)
+        assertTrue(firstJump.hasFocus())
+        assertTrue(firstJump.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_DOWN)))
         assertTrue(categories.hasFocus())
         assertTrue(requireNotNull(categories.focusedChild).dispatchKeyEvent(
             KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT),
@@ -397,9 +401,217 @@ class TvUiRegressionTest {
         val firstCategory = requireNotNull(categories.findViewHolderForAdapterPosition(0)?.itemView)
         firstCategory.requestFocus()
         assertTrue(firstCategory.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_UP)))
+        val last = activity.findViewById<View>(R.id.category_last)
+        assertTrue(last.hasFocus())
+        assertTrue(last.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_UP)))
         assertTrue(categorySearch.hasFocus())
         assertTrue(categorySearch.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_UP)))
         assertTrue(search.hasFocus())
+    }
+
+    @Test
+    fun tvPrimaryRailStaysInOrderAcrossCatalogsAndHome() {
+        val ids = listOf(R.id.nav_home, R.id.nav_live, R.id.nav_movies, R.id.nav_series,
+            R.id.nav_search, R.id.nav_account, R.id.nav_settings, R.id.nav_exit)
+        val footer = activity.findViewById<TextView>(R.id.home_footer)
+        assertTrue(footer.isShown)
+        assertTrue(footer.text.contains("+44 7988 564313"))
+        assertTrue(footer.text.contains("© 2027 Crown Media. All rights reserved."))
+        assertFalse(footer.isFocusable)
+        ids.take(4).forEach { section ->
+            activity.findViewById<View>(section).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(section == R.id.nav_home, footer.isShown)
+            assertTrue(activity.findViewById<View>(ids.first()).requestFocus())
+            fun move(code: Int, expected: Int) {
+                val rail = activity.findViewById<View>(R.id.side_nav)
+                assertTrue(requireNotNull(rail.findFocus()).dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code)))
+                assertTrue(activity.findViewById<View>(expected).hasFocus())
+            }
+            (ids.drop(1) + ids.last()).forEach { move(KeyEvent.KEYCODE_DPAD_DOWN, it) }
+            (ids.reversed().drop(1) + ids.first()).forEach { move(KeyEvent.KEYCODE_DPAD_UP, it) }
+        }
+    }
+
+    @Test
+    fun tvCategoryJumpsFocusBothEndsAndKeepSelection() = runBlocking {
+        val playlist = requireNotNull(testStore.selected())
+        val cache = CatalogCache(CrownDatabase.get(RuntimeEnvironment.getApplication()).catalogDao())
+        cache.deletePlaylist(playlist.id)
+        val list = activity.findViewById<RecyclerView>(R.id.category_list)
+        val adapter = list.adapter as CategoryAdapter
+        fun press(code: Int) {
+            val view = requireNotNull(activity.findViewById<View>(R.id.category_bar).findFocus())
+            assertTrue(view.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code)))
+            view.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+            shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+        }
+        for ((nav, kind) in listOf(R.id.nav_live to "live", R.id.nav_movies to "movie", R.id.nav_series to "series")) {
+            val values = (1..40).map { XtreamCategory("$kind-$it", "Category $it") }
+            cache.saveCategories(playlist.id, kind, values)
+            cache.saveItems(playlist.id, kind, null, values.mapIndexed { index, category ->
+                searchItem("$index", "Test $index").copy(categoryId = category.id)
+            })
+            testStore.markCatalogRefreshed(playlist.id, kind, null)
+            activity.findViewById<View>(nav).performClick()
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (adapter.positionOf(values.last().id) < 0 && System.nanoTime() < deadline) {
+                shadowOf(Looper.getMainLooper()).idleFor(50, TimeUnit.MILLISECONDS)
+            }
+            shadowOf(Looper.getMainLooper()).idleFor(200, TimeUnit.MILLISECONDS)
+            assertTrue(adapter.itemCount >= 40)
+            assertFalse(activity.findViewById<TextView>(R.id.screen_subtitle).text.contains("Hold OK"))
+            val first = requireNotNull(list.findViewHolderForAdapterPosition(0)?.itemView)
+            assertTrue(first.requestFocus())
+            press(KeyEvent.KEYCODE_DPAD_UP)
+            assertTrue(activity.findViewById<View>(R.id.category_last).hasFocus())
+            press(KeyEvent.KEYCODE_DPAD_CENTER)
+            assertEquals(adapter.itemCount - 1, list.getChildAdapterPosition(requireNotNull(list.focusedChild)))
+            press(KeyEvent.KEYCODE_DPAD_UP)
+            assertEquals(adapter.itemCount - 2, list.getChildAdapterPosition(requireNotNull(list.focusedChild)))
+            press(KeyEvent.KEYCODE_DPAD_DOWN)
+            press(KeyEvent.KEYCODE_DPAD_DOWN)
+            assertTrue(activity.findViewById<View>(R.id.category_first).hasFocus())
+            press(KeyEvent.KEYCODE_DPAD_CENTER)
+            assertEquals(0, list.getChildAdapterPosition(requireNotNull(list.focusedChild)))
+            val selected = if (kind == "live") 2 else 0
+            assertTrue(requireNotNull(list.findViewHolderForAdapterPosition(selected)).itemView.isSelected)
+            press(KeyEvent.KEYCODE_DPAD_DOWN)
+            assertEquals(1, list.getChildAdapterPosition(requireNotNull(list.focusedChild)))
+        }
+    }
+
+    @Test
+    fun coldLiveRequestsOnlyTheThirdDisplayedCategory() {
+        val server = java.net.ServerSocket(0, 4, java.net.InetAddress.getByName("127.0.0.1"))
+        val channelRequests = java.util.concurrent.CopyOnWriteArrayList<String>()
+        fun reply(query: String): String =
+            when {
+                "action=get_live_categories" in query ->
+                    """[{"category_id":"0","category_name":"All Channels"},{"category_id":"52","category_name":"Regional"},{"category_id":"71","category_name":"Music"}]"""
+                "action=get_live_streams" in query -> {
+                    channelRequests.add(query)
+                    """[{"stream_id":42,"name":"Local channel","category_id":"52"}]"""
+                }
+                else -> "[]"
+            }
+        val worker = kotlin.concurrent.thread(isDaemon = true) {
+            while (!server.isClosed) {
+                val socket = try { server.accept() } catch (_: java.net.SocketException) { break }
+                socket.use {
+                    it.soTimeout = 3000
+                    val input = it.getInputStream().bufferedReader()
+                    val query = input.readLine().substringBefore(" HTTP/").substringAfter('?')
+                    while (!input.readLine().isNullOrEmpty()) Unit
+                    val body = reply(query).toByteArray()
+                    val headers = "HTTP/1.1 200 OK\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
+                    it.getOutputStream().write(headers.toByteArray() + body)
+                }
+            }
+        }
+        try {
+            testStore.save("Cold", ProviderCredentials("http://127.0.0.1:${server.localPort}", "user", "pass"), null, "ACTIVE", 0, 1)
+            activity.findViewById<View>(R.id.nav_live).performClick()
+            val grid = activity.findViewById<RecyclerView>(R.id.content_grid)
+            waitForTitles(grid, setOf("Local channel"))
+            assertEquals(1, channelRequests.size)
+            assertTrue("category_id=52" in channelRequests.single().split('&'))
+            assertEquals("Local channel", (grid.adapter as CatalogAdapter).currentItems.single().title)
+        } finally {
+            server.close()
+            worker.join(3000)
+        }
+    }
+
+    @Test
+    fun freshLiveUsesThirdVisibleRowAndRemembersExplicitAllUntilPlaylistChanges() = runBlocking {
+        val playlist = requireNotNull(testStore.selected())
+        val cache = CatalogCache(CrownDatabase.get(RuntimeEnvironment.getApplication()).catalogDao())
+        val grid = activity.findViewById<RecyclerView>(R.id.content_grid)
+        val list = activity.findViewById<RecyclerView>(R.id.category_list)
+        suspend fun seed(id: String, first: String) {
+            cache.saveCategories(id, "live", listOf(
+                XtreamCategory("0", "All Channels"), XtreamCategory("hidden", "Hidden"),
+                XtreamCategory("empty", "Empty"), XtreamCategory(first, "Local"), XtreamCategory("other", "Other"),
+            ))
+            testStore.setHiddenCategories(id, setOf("hidden"))
+            cache.saveItems(id, "live", null, listOf(
+                searchItem("11", first).copy(categoryId = first),
+                searchItem("12", "Other").copy(categoryId = "other"),
+            ))
+            testStore.markCatalogRefreshed(id, "live", null)
+            testStore.markCatalogRefreshed(id, "live", first)
+        }
+        fun enter(expected: Set<String>, selected: Int) {
+            activity.findViewById<View>(R.id.nav_live).performClick()
+            waitForTitles(grid, expected)
+            shadowOf(Looper.getMainLooper()).idleFor(200, TimeUnit.MILLISECONDS)
+            assertEquals(expected, (grid.adapter as CatalogAdapter).currentItems.map { it.title }.toSet())
+            assertTrue(requireNotNull(list.findViewHolderForAdapterPosition(selected)).itemView.isSelected)
+            val nav = activity.findViewById<View>(R.id.nav_live)
+            assertTrue(nav.requestFocus())
+            assertTrue(nav.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT)))
+            assertEquals(selected, list.getChildAdapterPosition(requireNotNull(list.focusedChild)))
+        }
+        seed(playlist.id, "local-a")
+        enter(setOf("local-a"), 2)
+        requireNotNull(list.findViewHolderForAdapterPosition(0)).itemView.performClick()
+        waitForTitles(grid, setOf("local-a", "Other"))
+        activity.findViewById<View>(R.id.nav_home).performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        enter(setOf("local-a", "Other"), 0)
+        activity.findViewById<View>(R.id.nav_home).performClick()
+        val second = testStore.save("Second", playlist.credentials, null, "ACTIVE", 0, 1)
+        seed(second.id, "local-b")
+        enter(setOf("local-b"), 2)
+    }
+
+    @Test
+    fun tvMovieCloseAndBackRestoreScrolledCardRepeatedly() = runBlocking {
+        val playlist = requireNotNull(testStore.selected())
+        val cache = CatalogCache(CrownDatabase.get(RuntimeEnvironment.getApplication()).catalogDao())
+        cache.deletePlaylist(playlist.id)
+        val items = (1..40).map { searchItem("$it", "Movie $it") }
+        cache.saveCategories(playlist.id, "movie", listOf(XtreamCategory("test", "Action")))
+        cache.saveItems(playlist.id, "movie", null, items)
+        testStore.markCatalogRefreshed(playlist.id, "movie", null)
+        testStore.markCatalogRefreshed(playlist.id, "movie", "test")
+        activity.findViewById<View>(R.id.nav_movies).performClick()
+        val grid = activity.findViewById<RecyclerView>(R.id.content_grid)
+        waitForTitles(grid, items.map { it.name }.toSet())
+        val list = activity.findViewById<RecyclerView>(R.id.category_list)
+        shadowOf(Looper.getMainLooper()).idleFor(150, TimeUnit.MILLISECONDS)
+        val action = (list.adapter as CategoryAdapter).positionOf("test")
+        requireNotNull(list.findViewHolderForAdapterPosition(action)).itemView.performClick()
+        waitForTitles(grid, items.map { it.name }.toSet())
+        shadowOf(Looper.getMainLooper()).idleFor(200, TimeUnit.MILLISECONDS)
+        val manager = grid.layoutManager as GridLayoutManager
+        manager.scrollToPositionWithOffset(24, dp(16))
+        shadowOf(Looper.getMainLooper()).idle()
+        val card = (grid.adapter as CatalogAdapter).currentItems[25]
+        val movie = items.first { it.id == card.id }
+        assertTrue(requireNotNull(manager.findViewByPosition(25)).requestFocus())
+        shadowOf(Looper.getMainLooper()).idle()
+        val top = requireNotNull(grid.focusedChild).top
+        val loading = MainActivity::class.java.declaredMethods.single { it.name == "showState" }.apply { isAccessible = true }
+        val show = MainActivity::class.java.declaredMethods.single { it.name == "showMovieDetails" }.apply { isAccessible = true }
+        repeat(4) { attempt ->
+            loading.invoke(activity, "Loading movie", card.title, true, false, "", false)
+            show.invoke(activity, playlist, card, movie)
+            shadowOf(Looper.getMainLooper()).idle()
+            val dialog = ShadowAlertDialog.getLatestAlertDialog()
+            if (attempt % 2 == 0) {
+                dialog.getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+            } else {
+                dialog.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK))
+                dialog.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK))
+            }
+            shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+            assertFalse(dialog.isShowing)
+            assertEquals(25, grid.getChildAdapterPosition(requireNotNull(grid.focusedChild)))
+            assertEquals(top, requireNotNull(grid.focusedChild).top)
+            assertTrue(requireNotNull(list.findViewHolderForAdapterPosition(action)).itemView.isSelected)
+        }
     }
 
     @Test
@@ -539,6 +751,7 @@ class TvUiRegressionTest {
     }
 
     @Test
+    @Config(qualifiers = "w860dp-h484dp-television-xhdpi")
     fun constrainedLiveChannelActionsStackWithoutChangingGeometryWhenLabelsChange() {
         val play = activity.findViewById<Button>(R.id.live_channel_play)
         val favourite = activity.findViewById<Button>(R.id.live_channel_favourite)
@@ -568,7 +781,7 @@ class TvUiRegressionTest {
         assertEquals(ContextCompat.getColor(activity, R.color.crown_accent_movies), moviesBadge.backgroundTintList?.defaultColor)
         live.requestFocus()
         assertEquals(ContextCompat.getColor(activity, R.color.crown_primary_bright), live.strokeColor)
-        assertEquals(dp(3), live.strokeWidth)
+        assertEquals((3 * activity.resources.displayMetrics.density).toInt(), live.strokeWidth)
         assertEquals(ImageView.ScaleType.FIT_CENTER, live.findViewById<ImageView>(R.id.artwork).scaleType)
         assertEquals(ImageView.ScaleType.FIT_CENTER, movies.findViewById<ImageView>(R.id.artwork).scaleType)
     }
@@ -934,7 +1147,7 @@ class TvUiRegressionTest {
         val menu = activity.findViewById<View>(R.id.category_menu_button)
         val navHome = activity.findViewById<Button>(R.id.nav_home)
 
-        assertEquals(4, (grid.layoutManager as GridLayoutManager).spanCount)
+        assertEquals(5, (grid.layoutManager as GridLayoutManager).spanCount)
         assertEquals(R.id.category_list, grid.nextFocusLeftId)
         assertEquals(R.id.nav_live, categories.nextFocusLeftId)
         assertEquals(R.id.content_grid, categories.nextFocusRightId)
@@ -946,7 +1159,7 @@ class TvUiRegressionTest {
         val categorySearch = activity.findViewById<EditText>(R.id.category_search_box)
         assertEquals("Search live channels", search.hint.toString())
         assertEquals(R.id.category_search_box, search.nextFocusDownId)
-        assertEquals(R.id.category_list, categorySearch.nextFocusDownId)
+        assertEquals(R.id.category_first, categorySearch.nextFocusDownId)
         assertEquals(R.id.search_box, categorySearch.nextFocusUpId)
         assertEquals(RecyclerView.VERTICAL, (categories.layoutManager as LinearLayoutManager).orientation)
         assertEquals(dp(192), activity.findViewById<View>(R.id.category_bar).layoutParams.width)
@@ -955,7 +1168,7 @@ class TvUiRegressionTest {
         assertEquals(0, categories.layoutParams.height)
         assertFalse(activity.findViewById<TextView>(R.id.nav_live).text.contains('\n'))
         val scaledDensity = activity.resources.displayMetrics.density * activity.resources.configuration.fontScale
-        assertEquals(12f, navHome.textSize / scaledDensity, 0.1f)
+        assertEquals((12f * scaledDensity).roundToInt(), navHome.textSize.roundToInt())
     }
 
     @Test
@@ -1032,8 +1245,8 @@ class TvUiRegressionTest {
         assertEquals(R.id.top_bar, categoryParams.topToBottom)
         assertEquals(R.id.category_bar, gridParams.startToEnd)
         assertEquals(R.id.top_bar, gridParams.topToBottom)
-        assertEquals(dp(16).toFloat(), topBar.elevation, 0.1f)
-        assertEquals(dp(12).toFloat(), categories.elevation, 0.1f)
+        assertEquals(16 * activity.resources.displayMetrics.density, topBar.elevation, 0.1f)
+        assertEquals(12 * activity.resources.displayMetrics.density, categories.elevation, 0.1f)
         assertNotNull(topBar.background)
         assertNotNull(categories.background)
 
@@ -1550,6 +1763,81 @@ class TvUiRegressionTest {
     }
 
     @Test
+    @Config(qualifiers = "w640dp-h360dp-land-television-xhdpi")
+    fun shortTvKeepsExitAndAccountControlsReachable() {
+        shadowOf(Looper.getMainLooper()).idle()
+        val rail = activity.findViewById<View>(R.id.tv_nav_panel)
+        val exit = activity.findViewById<View>(R.id.nav_exit)
+        assertTrue(rail.height > 0)
+        assertTrue(exit.bottom <= rail.height - rail.paddingBottom)
+        assertTrue(exit.requestFocus())
+        activity.findViewById<View>(R.id.nav_account).performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        val account = ShadowAlertDialog.getLatestAlertDialog()
+        assertTrue(account.isShowing)
+        assertEquals(activity.resources.displayMetrics.densityDpi, account.context.resources.displayMetrics.densityDpi)
+        assertTrue(account.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus())
+        account.getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(account.isShowing)
+    }
+
+    @Test
+    fun tvScalesPreservePhysicalViewportAndAccessibilityFontSize() {
+        for ((width, height, dpi) in listOf(Triple(1280, 720, 213), Triple(1920, 1080, 320), Triple(3840, 2160, 640))) {
+            for (scale in TvUiScale.options) {
+                val config = Configuration(activity.resources.configuration).apply {
+                    densityDpi = dpi
+                    screenWidthDp = (width * 160f / dpi).roundToInt()
+                    screenHeightDp = (height * 160f / dpi).roundToInt()
+                    smallestScreenWidthDp = screenHeightDp
+                    fontScale = 1.15f
+                }
+                TvUiScale.applyTo(config, scale)
+                assertEquals((dpi * scale).roundToInt(), config.densityDpi)
+                assertEquals(1.15f, config.fontScale, 0f)
+                assertEquals(width.toFloat(), config.screenWidthDp * config.densityDpi / 160f, 2f)
+                assertEquals(height.toFloat(), config.screenHeightDp * config.densityDpi / 160f, 2f)
+                assertEquals(config.screenHeightDp, config.smallestScreenWidthDp)
+            }
+        }
+    }
+
+    @Test
+    fun appearanceSelectsPersistentScaleForShellAndPlayer() {
+        val app = RuntimeEnvironment.getApplication()
+        val original = app.resources.configuration
+        assertEquals((original.densityDpi * TV_UI_SCALE).roundToInt(), activity.resources.displayMetrics.densityDpi)
+        assertEquals(original.fontScale, activity.resources.configuration.fontScale, 0f)
+        assertEquals(original.screenWidthDp / TV_UI_SCALE, activity.resources.configuration.screenWidthDp.toFloat(), 1f)
+        fun select(index: Int) {
+            val list = ShadowAlertDialog.getLatestAlertDialog().listView
+            requireNotNull(list.onItemClickListener).onItemClick(list, null, index, index.toLong())
+        }
+        activity.findViewById<View>(R.id.nav_settings).performClick()
+        select(7)
+        select(0)
+        val choices = ShadowAlertDialog.getLatestAlertDialog().listView
+        assertEquals(5, choices.count)
+        assertEquals(2, choices.checkedItemPosition)
+        assertTrue(choices.adapter.getItem(1).toString().contains("85%"))
+        select(1)
+        assertEquals(0.85f, TvUiScale.read(app), 0f)
+        val relaunched = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val expected = (original.densityDpi * 0.85f).roundToInt()
+        assertEquals(expected, relaunched.get().resources.displayMetrics.densityDpi)
+        val player = Robolectric.buildActivity(uk.crownmedia.player.PlayerActivity::class.java).create()
+        assertEquals(expected, player.get().resources.displayMetrics.densityDpi)
+        val title = player.get().findViewById<TextView>(uk.crownmedia.player.R.id.player_title)
+        assertEquals(20f * expected / 160, title.textSize, 0.5f)
+        val surface = player.get().findViewById<View>(uk.crownmedia.player.R.id.player_view)
+        assertEquals(ViewGroup.LayoutParams.MATCH_PARENT, surface.layoutParams.width)
+        assertEquals(ViewGroup.LayoutParams.MATCH_PARENT, surface.layoutParams.height)
+        player.destroy()
+        relaunched.pause().stop().destroy()
+    }
+
+    @Test
     fun settingsExposesRecoverableAutoMobileAndTvLayoutChoices() {
         activity.findViewById<View>(R.id.nav_settings).performClick()
 
@@ -1599,7 +1887,7 @@ class TvUiRegressionTest {
         return null
     }
 
-    private fun dp(value: Int) = (value * activity.resources.displayMetrics.density).toInt()
+    private fun dp(value: Int) = (value * activity.resources.displayMetrics.density).roundToInt()
 
     private fun searchItem(id: String, title: String) = XtreamItem(
         id = id,

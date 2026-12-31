@@ -41,7 +41,7 @@ Firebase configuration is present. To enable it:
 1. Create or select a Firebase project with Google Analytics enabled.
 2. Register Android apps `uk.crownmedia.app` and `uk.crownmedia.app.debug` in the same project so
    release and debug variants are both represented in the downloaded configuration.
-3. Place its `google-services.json` at `app/google-services.json` before building the release.
+3. Place the production `google-services.json` at `app/src/release/google-services.json` before building the release. Use `app/google-services.json` for a shared configuration that also registers the debug package. Both paths are ignored by Git.
 
 The configuration file is intentionally ignored by Git. Supply it to release builds through the
 local build environment or CI secrets. Collection defaults on when Firebase is configured and users

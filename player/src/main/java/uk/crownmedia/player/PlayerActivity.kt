@@ -42,8 +42,18 @@ import uk.crownmedia.core.design.StreamAvailability
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
+/** Allows the host app to apply its selected layout before Media3 inflates the controls. */
+interface PlayerUiContextProvider {
+    fun playerUiContext(base: Context): Context
+}
+
 @UnstableApi
 class PlayerActivity : AppCompatActivity() {
+    override fun attachBaseContext(newBase: Context) {
+        val provider = newBase.applicationContext as? PlayerUiContextProvider
+        super.attachBaseContext(provider?.playerUiContext(newBase) ?: newBase)
+    }
+
     private lateinit var playerView: PlayerView
     private lateinit var playerTitle: TextView
     private lateinit var playbackError: View

@@ -7,6 +7,16 @@ import uk.crownmedia.data.xtream.XtreamCategory
 
 class CategoryPresentationTest {
     @Test
+    fun liveDefaultUsesDisplayedPositionAndHandlesShortOrEmptyLists() {
+        val rows = listOf(XtreamCategory("a", "One"), XtreamCategory("b", "Two"), XtreamCategory("c", "Three"))
+        assertEquals(null, initialLiveCategory(emptyList()))
+        assertEquals(rows.first(), initialLiveCategory(rows.take(1)))
+        assertEquals(rows.first(), initialLiveCategory(rows.take(2)))
+        assertEquals(rows.last(), initialLiveCategory(rows))
+        assertEquals(rows.first(), initialLiveCategory(rows.reversed()))
+    }
+
+    @Test
     fun removesProviderAllAndDuplicateIdsWhileKeepingDistinctProviderBouquets() {
         val result = displayedCategoryList(
             listOf(

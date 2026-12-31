@@ -2,6 +2,7 @@ package uk.crownmedia.app
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import kotlin.math.roundToInt
 import org.junit.Test
 
 class TvResponsiveSizingTest {
@@ -38,6 +39,14 @@ class TvResponsiveSizingTest {
         assertEquals(2, MainActivity.responsiveTvContentColumnCount(640))
         assertEquals(4, MainActivity.responsiveTvContentColumnCount(960))
         assertEquals(5, MainActivity.responsiveTvContentColumnCount(1280))
+    }
+
+    @Test
+    fun compactTvGridsUseTheExtraViewportAtEachResolution() {
+        for ((width, columns) in listOf(640 to 3, 960 to 5, 1280 to 6)) {
+            val viewport = (width / TV_UI_SCALE).roundToInt()
+            assertEquals(columns, MainActivity.responsiveTvContentColumnCount(viewport, width))
+        }
     }
 
     @Test

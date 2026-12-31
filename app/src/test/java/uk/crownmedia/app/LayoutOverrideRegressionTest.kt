@@ -48,6 +48,7 @@ class LayoutOverrideRegressionTest {
         val artworkContainer = content.findViewById<ImageView>(R.id.artwork).parent as View
 
         assertEquals(Configuration.UI_MODE_TYPE_NORMAL, mode)
+        assertEquals(RuntimeEnvironment.getApplication().resources.displayMetrics.densityDpi, activity.resources.displayMetrics.densityDpi)
         assertEquals(dp(64), activity.findViewById<View>(R.id.side_nav).layoutParams.height)
         assertEquals(dp(152), activity.findViewById<ImageView>(R.id.login_logo).layoutParams.width)
         assertEquals(dp(48), category.layoutParams.height)
