@@ -3,6 +3,9 @@ package uk.crownmedia.app
 import uk.crownmedia.data.xtream.XtreamCategory
 import java.util.Locale
 
+internal fun initialLiveCategory(displayed: List<XtreamCategory>): XtreamCategory? =
+    displayed.getOrNull(2) ?: displayed.firstOrNull()
+
 internal fun displayedCategoryList(
     providerCategories: List<XtreamCategory>,
     hiddenIds: Set<String> = emptySet(),

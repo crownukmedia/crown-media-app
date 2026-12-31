@@ -73,6 +73,32 @@ class PostLoginMobileUiTest {
     }
 
     @Test
+    fun phoneHomeFooterFitsAboveNavigation() = verifyHomeFooter()
+
+    @Test
+    @Config(qualifiers = "sw700dp-w700dp-h1024dp-port")
+    fun tabletHomeFooterFitsAboveNavigation() = verifyHomeFooter()
+
+    private fun verifyHomeFooter() {
+        shadowOf(Looper.getMainLooper()).idle()
+        val footer = activity.findViewById<TextView>(R.id.home_footer)
+        val nav = activity.findViewById<View>(R.id.side_nav)
+        val grid = activity.findViewById<RecyclerView>(R.id.content_grid)
+        assertTrue(footer.isShown)
+        assertFalse(footer.isFocusable)
+        assertTrue(footer.text.contains("Customer Support: +44 7988 564313"))
+        assertTrue(footer.text.contains("© 2027 Crown Media. All rights reserved."))
+        assertTrue(footer.height > 0)
+        assertTrue(grid.bottom <= footer.top)
+        assertTrue(footer.bottom <= nav.top)
+        activity.findViewById<View>(R.id.nav_movies).performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(View.GONE, footer.visibility)
+        activity.findViewById<View>(R.id.nav_home).performClick()
+        assertTrue(footer.isShown)
+    }
+
+    @Test
     fun authenticatedHeaderUsesCompactProportionalLogo() {
         val density = activity.resources.displayMetrics.density
         val logo = activity.findViewById<ImageView>(R.id.brand_logo)
@@ -277,6 +303,7 @@ class PostLoginMobileUiTest {
 
         activity.findViewById<View>(R.id.nav_movies).performClick()
         awaitUi { adapter.currentItems.size == 2 }
+        awaitUi { grid.isShown && grid.bottom == activity.findViewById<View>(R.id.side_nav).top }
         val baseCards = adapter.currentItems.toList()
         search.setText("needle")
         awaitUi { adapter.currentItems.map(CatalogCard::id) == listOf("movie-match") }
@@ -426,6 +453,30 @@ class PostLoginMobileUiTest {
         assertEquals((48 * density).toInt(), actions.layoutParams.width)
         assertEquals((48 * density).toInt(), menu.layoutParams.width)
         assertEquals((48 * density).toInt(), activity.findViewById<View>(R.id.category_list).layoutParams.height)
+    }
+
+    @Test
+    fun phoneLiveStartsWithThirdCategoryChannels() = verifyLiveDefault()
+
+    @Test
+    @Config(qualifiers = "sw700dp-port")
+    fun tabletLiveStartsWithThirdCategoryChannels() = verifyLiveDefault()
+
+    private fun verifyLiveDefault() = runBlocking {
+        val playlist = requireNotNull(testStore.selected())
+        val cache = CatalogCache(CrownDatabase.get(RuntimeEnvironment.getApplication()).catalogDao())
+        cache.saveCategories(playlist.id, "live", listOf(XtreamCategory("41", "Regional"), XtreamCategory("99", "World")))
+        cache.saveItems(playlist.id, "live", null, listOf(
+            searchItem("1", "Local news").copy(categoryId = "41"),
+            searchItem("2", "International").copy(categoryId = "99"),
+        ))
+        testStore.markCatalogRefreshed(playlist.id, "live", null)
+        testStore.markCatalogRefreshed(playlist.id, "live", "41")
+        activity.findViewById<View>(R.id.nav_live).performClick()
+        val adapter = activity.findViewById<RecyclerView>(R.id.content_grid).adapter as CatalogAdapter
+        awaitCategoryAdapter("Expected only the third category's channels") {
+            adapter.currentItems.map { it.title } == listOf("Local news")
+        }
     }
 
     @Test

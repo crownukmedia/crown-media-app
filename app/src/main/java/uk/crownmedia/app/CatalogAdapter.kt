@@ -337,8 +337,18 @@ class CatalogAdapter(
                 binding.artwork.setPadding(brandInset, brandInset, brandInset, brandInset)
                 binding.artwork.setBackgroundColor(ContextCompat.getColor(binding.root.context, R.color.white))
             }
-            showBrandArtwork()
-            binding.artwork.load(source) {
+            fun showTileArtwork() {
+                binding.artwork.setBackgroundColor(ContextCompat.getColor(binding.root.context, R.color.crown_surface))
+                binding.artwork.scaleType = ImageView.ScaleType.FIT_CENTER
+                binding.artwork.setPadding(tileInset, tileInset, tileInset, tileInset)
+            }
+            // Let Android render bundled TV vectors directly at the measured tile size.
+            if (television && value.kind == "home" && source is Int && source == value.localArtwork) {
+                binding.artwork.dispose()
+                showTileArtwork()
+                binding.artwork.setImageResource(source)
+            } else binding.artwork.load(source) {
+                showBrandArtwork()
                 size(if (poster) 360 else 480, if (poster) 540 else 270)
                 precision(Precision.INEXACT)
                 memoryCachePolicy(CachePolicy.ENABLED)
@@ -356,9 +366,7 @@ class CatalogAdapter(
                             // Bundled Home/feature artwork is a complete 16:9 composition, not a
                             // poster. Contain it on every layout so responsive card widths cannot
                             // crop or over-zoom the icon artwork.
-                            binding.artwork.setBackgroundColor(ContextCompat.getColor(binding.root.context, R.color.crown_surface))
-                            binding.artwork.scaleType = ImageView.ScaleType.FIT_CENTER
-                            binding.artwork.setPadding(tileInset, tileInset, tileInset, tileInset)
+                            showTileArtwork()
                         } else {
                             binding.artwork.setBackgroundColor(ContextCompat.getColor(binding.root.context, if (value.kind == "live") R.color.white else R.color.crown_surface))
                             binding.artwork.scaleType = when (value.kind) {

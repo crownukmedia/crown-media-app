@@ -1,10 +1,18 @@
+import com.google.gms.googleservices.GoogleServicesPlugin
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
 }
 
-if (file("google-services.json").exists()) {
+if (file("google-services.json").exists() || file("src/release/google-services.json").exists()) {
     apply(plugin = "com.google.gms.google-services")
+    // A production-only Firebase registration must not be used by the .debug package.
+    if (!file("google-services.json").exists()) {
+        extensions.configure<GoogleServicesPlugin.GoogleServicesPluginConfig> {
+            missingGoogleServicesStrategy = GoogleServicesPlugin.MissingGoogleServicesStrategy.IGNORE
+        }
+    }
 }
 
 val crownActivationBaseUrl = providers.gradleProperty("crownActivationBaseUrl").orElse("").get()
@@ -21,8 +29,8 @@ android {
         applicationId = "uk.crownmedia.app"
         minSdk = 21
         targetSdk = 34
-        versionCode = 8
-        versionName = "0.8.0"
+        versionCode = 11
+        versionName = "0.9.2"
         vectorDrawables.useSupportLibrary = true
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "ACTIVATION_BASE_URL", quotedBuildConfig(crownActivationBaseUrl))

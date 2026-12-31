@@ -16,6 +16,7 @@ import android.util.Log
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.View
+import android.view.ViewGroup
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.WindowManager
@@ -39,6 +40,7 @@ import androidx.core.view.isVisible
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.doOnLayout
+import androidx.core.view.doOnNextLayout
 import androidx.core.view.ViewCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -165,17 +167,21 @@ class MainActivity : AppCompatActivity() {
     private val categorySearchContextIds = EnumMap<Section, String>(Section::class.java)
     private var updatingCategorySearchBox = false
 
+    // Size proportional rails from the original width so they shrink with the other controls.
+    private var originalWidthDp = 0
+
     override fun attachBaseContext(newBase: Context) {
         detectedDeviceClass = newBase.deviceClass()
+        originalWidthDp = newBase.resources.configuration.screenWidthDp
         val selectedLayout = LayoutSelection(newBase).resolve(detectedDeviceClass)
-        val configuration = Configuration(newBase.resources.configuration).apply {
-            val selectedUiMode = when (selectedLayout) {
-                AppLayout.MOBILE -> Configuration.UI_MODE_TYPE_NORMAL
-                AppLayout.TELEVISION -> Configuration.UI_MODE_TYPE_TELEVISION
+        if (selectedLayout == AppLayout.TELEVISION) {
+            super.attachBaseContext(TvUiScale.wrap(newBase))
+        } else {
+            val configuration = Configuration(newBase.resources.configuration).apply {
+                uiMode = (uiMode and Configuration.UI_MODE_TYPE_MASK.inv()) or Configuration.UI_MODE_TYPE_NORMAL
             }
-            uiMode = (uiMode and Configuration.UI_MODE_TYPE_MASK.inv()) or selectedUiMode
+            super.attachBaseContext(newBase.createConfigurationContext(configuration))
         }
-        super.attachBaseContext(newBase.createConfigurationContext(configuration))
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -283,8 +289,9 @@ class MainActivity : AppCompatActivity() {
         }
         binding.categoryList.adapter = categoriesAdapter
         if (television) {
+            configureTvCategoryJumps()
             binding.categoryBar.layoutParams = binding.categoryBar.layoutParams.apply {
-                width = dp(responsiveTvCategoryNavigationWidthDp(resources.configuration.screenWidthDp))
+                width = dp(responsiveTvCategoryNavigationWidthDp(originalWidthDp))
             }
         }
         binding.categoryMenuButton.setOnClickListener {
@@ -314,7 +321,7 @@ class MainActivity : AppCompatActivity() {
             ::onLivePreviewHostAvailability,
         )
         val initialColumns = when {
-            television -> responsiveTvContentColumnCount(resources.configuration.screenWidthDp)
+            television -> tvGridColumns()
             resources.configuration.smallestScreenWidthDp >= 600 -> 4
             else -> 1
         }
@@ -392,7 +399,7 @@ class MainActivity : AppCompatActivity() {
         }
         updateLivePreviewAudioControl()
         val actions = listOf(play, favourite, group)
-        val vertical = useVerticalLiveChannelActions(resources.configuration.screenWidthDp, isTelevisionLayout())
+        val vertical = useVerticalLiveChannelActions(resources.configuration.screenWidthDp, isTelevisionLayout(), originalWidthDp)
         findViewById<LinearLayout>(R.id.live_channel_actions).orientation =
             if (vertical) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
         actions.forEachIndexed { index, action ->
@@ -539,7 +546,19 @@ class MainActivity : AppCompatActivity() {
 
     private fun configureTvNavigationRail() {
         val buttons = tvNavigationButtons()
-        buttons.forEach { button ->
+        // Some high-density 720p boxes expose less height than the full stack of buttons.
+        binding.sideNav.doOnLayout { rail ->
+            val panel = findViewById<View>(R.id.tv_nav_panel)
+            val logo = findViewById<View>(R.id.brand_logo)
+            val margins = buttons.sumOf { (it.layoutParams as ViewGroup.MarginLayoutParams).bottomMargin }
+            val available = rail.height - panel.paddingTop - panel.paddingBottom - logo.height -
+                (logo.layoutParams as ViewGroup.MarginLayoutParams).bottomMargin - margins
+            val height = available / buttons.size
+            if (height in 1 until buttons.first().layoutParams.height) {
+                buttons.forEach { button -> button.layoutParams = button.layoutParams.apply { this.height = height } }
+            }
+        }
+        buttons.forEachIndexed { index, button ->
             tvNavigationLabels[button.id] = button.text
             button.contentDescription = button.text
             button.setOnFocusChangeListener { view, focused ->
@@ -554,7 +573,7 @@ class MainActivity : AppCompatActivity() {
                     // ConstraintSet application can temporarily detach focus while Navbar 3 is
                     // removed. Return it to the explicitly selected primary destination rather
                     // than allowing spatial search to choose an unrelated category or channel.
-                    if (closedChannelBrowser) view.post { if (!view.hasFocus()) view.requestFocus() }
+                    if (closedChannelBrowser) view.post { if (!binding.sideNav.hasFocus()) view.requestFocus() }
                 } else {
                     binding.root.post {
                         if (buttons.none(View::hasFocus)) setTvNavigationExpanded(false)
@@ -562,8 +581,15 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             button.setOnKeyListener { _, keyCode, event ->
+                if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+                // Spatial search can cross the flexible spacer into a nearby category.
+                if (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+                    val step = if (keyCode == KeyEvent.KEYCODE_DPAD_UP) -1 else 1
+                    var next = index + step
+                    while (next in buttons.indices && !buttons[next].requestFocus()) next += step
+                    return@setOnKeyListener true
+                }
                 if (
-                    event.action == KeyEvent.ACTION_DOWN &&
                     keyCode == KeyEvent.KEYCODE_DPAD_RIGHT &&
                     section in CATEGORY_SECTIONS &&
                     binding.categoryBar.isVisible &&
@@ -585,7 +611,7 @@ class MainActivity : AppCompatActivity() {
         applyTvNavigationLabels(expanded)
         tvNavigationAnimator?.cancel()
         val collapsedWidth = dp(TV_NAV_COLLAPSED_WIDTH_DP)
-        val responsiveExpandedDp = responsiveTvNavigationWidthDp(resources.configuration.screenWidthDp)
+        val responsiveExpandedDp = responsiveTvNavigationWidthDp(originalWidthDp)
         val targetWidth = if (expanded) dp(responsiveExpandedDp) else collapsedWidth
         tvNavigationAnimator = ValueAnimator.ofInt(rail.width.takeIf { it > 0 } ?: rail.layoutParams.width, targetWidth).apply {
             duration = TV_NAV_ANIMATION_MS
@@ -670,8 +696,47 @@ class MainActivity : AppCompatActivity() {
         return true
     }
 
+    private fun configureTvCategoryJumps() {
+        val first = findViewById<View>(R.id.category_first)
+        val last = findViewById<View>(R.id.category_last)
+        listOf(first, last).forEach { button ->
+            button.setOnClickListener {
+                val list = binding.categoryList
+                if (categoriesAdapter.itemCount == 0 || list.id in pendingTvFocusMoves) return@setOnClickListener
+                val position = if (button === first) 0 else categoriesAdapter.itemCount - 1
+                // Keep focus on a fixed control while the old rows are recycled, including
+                // when a remote's Page key invoked this action from the middle of the list.
+                button.requestFocus()
+                list.stopScroll()
+                if (list.findViewHolderForAdapterPosition(position)?.itemView?.requestFocus() == true) return@setOnClickListener
+                pendingTvFocusMoves.add(list.id)
+                list.doOnNextLayout {
+                    pendingTvFocusMoves.remove(list.id)
+                    if (button.hasFocus()) list.findViewHolderForAdapterPosition(position)?.itemView?.requestFocus()
+                }
+                list.scrollToPosition(position)
+            }
+            button.setOnKeyListener { _, code, event ->
+                if (event.action != KeyEvent.ACTION_DOWN || code !in TV_DPAD_KEYS) return@setOnKeyListener false
+                when (code) {
+                    KeyEvent.KEYCODE_DPAD_LEFT -> first.requestFocus()
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> last.requestFocus()
+                    KeyEvent.KEYCODE_DPAD_UP -> binding.categorySearchBox.requestFocus()
+                    KeyEvent.KEYCODE_DPAD_DOWN -> focusFirstCategorySearchResult()
+                }
+                true
+            }
+        }
+    }
+
     private fun handleCategoryDpad(view: View, position: Int, keyCode: Int, event: KeyEvent): Boolean {
         if (!isTelevisionLayout() || event.action != KeyEvent.ACTION_DOWN) return false
+        if (binding.categorySearchBox.isVisible) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_PAGE_UP -> return findViewById<View>(R.id.category_first).performClick()
+                KeyEvent.KEYCODE_PAGE_DOWN -> return findViewById<View>(R.id.category_last).performClick()
+            }
+        }
         if (keyCode !in TV_DPAD_KEYS) return false
         if (binding.categoryList.id in pendingTvFocusMoves) return true
         if (
@@ -680,7 +745,13 @@ class MainActivity : AppCompatActivity() {
             nestedSeries == null &&
             binding.categorySearchBox.isVisible
         ) {
-            binding.categorySearchBox.requestFocus()
+            findViewById<View>(R.id.category_last).requestFocus()
+            return true
+        }
+        if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN && position == categoriesAdapter.itemCount - 1 &&
+            binding.categorySearchBox.isVisible
+        ) {
+            findViewById<View>(R.id.category_first).requestFocus()
             return true
         }
         val move = tvCategoryFocusMove(
@@ -728,7 +799,7 @@ class MainActivity : AppCompatActivity() {
         fun focusAfterLayout(remainingAttempts: Int) {
             recyclerView.postOnAnimation {
                 val currentCount = recyclerView.adapter?.itemCount ?: 0
-                if (!recyclerView.isAttachedToWindow || currentCount == 0) {
+                if (!recyclerView.isAttachedToWindow || currentCount == 0 || (tvNavigationExpanded && binding.sideNav.hasFocus())) {
                     pendingTvFocusMoves.remove(recyclerView.id)
                     return@postOnAnimation
                 }
@@ -770,7 +841,13 @@ class MainActivity : AppCompatActivity() {
         binding.navExit,
     ).mapNotNull { it as? MaterialButton }
 
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+    private fun dp(value: Int): Int {
+        val pixels = value * resources.displayMetrics.density
+        return if (isTelevisionLayout()) pixels.roundToInt() else pixels.toInt()
+    }
+
+    private fun tvGridColumns() =
+        responsiveTvContentColumnCount(resources.configuration.screenWidthDp, originalWidthDp)
 
     private fun showMobileMenu(anchor: View) {
         if (store.selected() == null) return
@@ -883,7 +960,7 @@ class MainActivity : AppCompatActivity() {
                     KeyEvent.KEYCODE_DPAD_LEFT -> navigationView(section).requestFocus()
                     KeyEvent.KEYCODE_DPAD_RIGHT -> focusVisibleCatalogDestination(view)
                     KeyEvent.KEYCODE_DPAD_UP -> if (binding.searchBox.isVisible) binding.searchBox.requestFocus() else view.requestFocus()
-                    KeyEvent.KEYCODE_DPAD_DOWN -> focusFirstCategorySearchResult()
+                    KeyEvent.KEYCODE_DPAD_DOWN -> findViewById<View>(R.id.category_first).requestFocus()
                 }
                 true
             }
@@ -1020,7 +1097,7 @@ class MainActivity : AppCompatActivity() {
         if (value in PAGED_SECTIONS) {
             // Search is a local navigation action and must be available immediately, including
             // while a cold provider category list is still loading.
-            categoriesAdapter.submit(state.categories, currentCategory)
+            categoriesAdapter.submit(if (value == Section.LIVE && currentCategory.isEmpty()) emptyList() else state.categories, currentCategory)
         }
         binding.screenTitle.text = when (value) {
             Section.HOME -> "Welcome to Crown Media"
@@ -1132,6 +1209,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateSelectedNavigation(value: Section) {
+        binding.homeFooter.isVisible = value == Section.HOME
+        if (value == Section.HOME) {
+            val separator = if (isTelevisionLayout() || resources.configuration.screenWidthDp >= 600) " • " else "\n"
+            binding.homeFooter.text = getString(R.string.home_support) + separator +
+                getString(R.string.home_copyright, getString(R.string.app_name))
+        }
         binding.navHome.isSelected = value == Section.HOME || value in FEATURE_SECTIONS
         binding.navLive.isSelected = value == Section.LIVE
         binding.navMovies.isSelected = value == Section.MOVIES
@@ -1145,7 +1228,7 @@ class MainActivity : AppCompatActivity() {
         if (!isTelevisionLayout()) return
         val featureRoot = value in FEATURE_SECTIONS && sectionState(value).featureRoot
         contentLayoutManager.spanCount = if (value == Section.HOME) 3 else if (featureRoot) 2 else {
-            responsiveTvContentColumnCount(resources.configuration.screenWidthDp)
+            tvGridColumns()
         }
         catalogAdapter.setUniformLandscapeCards(value == Section.HOME || value == Section.SEARCH || featureRoot)
         val activeNav = navigationView(value)
@@ -1165,7 +1248,7 @@ class MainActivity : AppCompatActivity() {
         binding.categorySearchBox.nextFocusLeftId = activeNav.id
         binding.categorySearchBox.nextFocusRightId = binding.contentGrid.id
         binding.categorySearchBox.nextFocusUpId = binding.searchBox.id
-        binding.categorySearchBox.nextFocusDownId = binding.categoryList.id
+        binding.categorySearchBox.nextFocusDownId = R.id.category_first
         binding.categoryList.nextFocusLeftId = activeNav.id
         binding.categoryList.nextFocusRightId = binding.contentGrid.id
         binding.contentGrid.nextFocusLeftId = if (value in CATEGORY_SECTIONS && !featureRoot) binding.categoryList.id else activeNav.id
@@ -1200,32 +1283,81 @@ class MainActivity : AppCompatActivity() {
         }
         loadJob?.cancel()
         val requestGeneration = contentRequestGeneration
-        val requestedCategory = state.categoryId
+        val initialLive = target == Section.LIVE && state.categoryId.isEmpty()
+        if (initialLive) cancelCatalogWarmup(playlist.id, target.cardKind)
         if (state.cards.isEmpty()) {
             if (target == Section.LIVE && liveChannelBrowserOpen) openLiveChannelBrowser(emptyList(), restoreFocus = false)
             else showState("Loading", "", true, false, keepCategories = target in PAGED_SECTIONS)
         }
         loadJob = lifecycleScope.launch {
             val cacheStarted = SystemClock.elapsedRealtime()
-            val cachedResult = runCatching {
-                val categories = cache.categories(playlist.id, target.cardKind)
-                val page = cachedPage(playlist, target, requestedCategory, 0)
-                categories to page
+            fun isCurrent() = coroutineContext[Job]?.isCancelled != true &&
+                section == target && requestGeneration == contentRequestGeneration &&
+                sectionStates[target] === state && store.selected()?.id == playlist.id
+            var providerCategories = runCatching { cache.categories(playlist.id, target.cardKind) }.getOrDefault(emptyList())
+            if (!isCurrent()) return@launch
+            val fetchCategories = initialLive && providerCategories.isEmpty()
+            if (fetchCategories) {
+                try {
+                    providerCategories = api.categories(playlist.credentials, target.apiKind)
+                    cache.saveCategories(playlist.id, target.cardKind, providerCategories)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Throwable) {
+                    // A previously downloaded, ungrouped catalog remains usable offline.
+                    if (!store.catalogComplete(playlist.id, target.cardKind, null)) {
+                        if (isCurrent()) showFailure(error)
+                        return@launch
+                    }
+                }
             }
-            if (section != target || requestGeneration != contentRequestGeneration || state.categoryId != requestedCategory) return@launch
-            val (providerCategories, page) = cachedResult.getOrNull() ?: (emptyList<XtreamCategory>() to CatalogPage.EMPTY)
-            state.categories = baseCategories(providerCategories, playlist.id)
+            val displayed = if (target == Section.LIVE) {
+                liveCategories(playlist, providerCategories)
+            } else baseCategories(providerCategories, playlist.id)
+            if (!isCurrent()) return@launch
+            state.categories = displayed
+            if (initialLive) {
+                // Resolve after provider filtering and custom groups, before reading any channel page.
+                val category = initialLiveCategory(categoryNavigationItems(displayed))
+                if (category == null || requiresPin(category.name)) {
+                    categoriesAdapter.submit(displayed, "")
+                    showState("Choose a category", "Select a category to view channels.", false, false)
+                    if (category != null) verifyPin {
+                        if (isCurrent() && state.categoryId.isEmpty()) selectCategory(category)
+                    }
+                    return@launch
+                }
+                if (category.id.startsWith(CUSTOM_GROUP_CATEGORY_PREFIX)) {
+                    selectCustomChannelGroup(category)
+                    return@launch
+                }
+                state.categoryId = category.id
+                currentCategory = category.id
+                pendingContentFocusKey = null
+                categoriesAdapter.submit(displayed, category.id) {
+                    if (isCurrent() && state.categoryId == category.id) {
+                        if (isTelevisionLayout() && !tvNavigationExpanded && !binding.categorySearchBox.hasFocus() &&
+                            binding.searchBox.text.isNullOrEmpty()
+                        ) restoreCategoryFocus(category.id)
+                        else if (!isTelevisionLayout()) scrollCategoryIntoView(category.id)
+                    }
+                }
+            }
             // TV-009 safety net: a category preserved from a previous visit may no longer
             // exist after a catalog refresh — fall back to "All" instead of a stuck empty state.
-            if (state.categories.none { it.id == state.categoryId }) {
+            if (state.categories.none { it.id == state.categoryId } && !state.categoryId.startsWith(CUSTOM_GROUP_CATEGORY_PREFIX)) {
                 state.categoryId = "all"
+                currentCategory = state.categoryId
                 state.cards = emptyList()
                 state.nextOffset = 0
                 state.endReached = false
                 state.scrollState = null
                 state.categoryScrollState = null
             }
-            if (nestedSeries == null) categoriesAdapter.submit(state.categories, state.categoryId)
+            val requestedCategory = state.categoryId
+            val page = runCatching { cachedPage(playlist, target, requestedCategory, 0) }.getOrDefault(CatalogPage.EMPTY)
+            if (!isCurrent() || state.categoryId != requestedCategory) return@launch
+            if (!initialLive && nestedSeries == null) categoriesAdapter.submit(state.categories, state.categoryId)
             state.cards = page.cards
             state.nextOffset = page.consumed
             state.endReached = page.endReached
@@ -1244,8 +1376,11 @@ class MainActivity : AppCompatActivity() {
             startCatalogRefresh(
                 playlist,
                 target,
-                force = force || providerCategories.isEmpty(),
+                // A fresh Live entry already requested missing categories. Respect the channel
+                // cache's normal expiry when the provider has no groups or is offline.
+                force = force || (providerCategories.isEmpty() && !fetchCategories),
                 hadContent = state.cards.isNotEmpty(),
+                loadedCategories = if (fetchCategories) providerCategories else null,
             )
         }
     }
@@ -1470,13 +1605,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun sectionState(value: Section): SectionState =
-        sectionStates.getOrPut(value) { SectionState() }
+        sectionStates.getOrPut(value) {
+            // An unresolved Live entry is distinct from a user explicitly choosing All.
+            if (value == Section.LIVE) SectionState(categoryId = "") else SectionState()
+        }
 
     private fun captureSectionState() {
         if (nestedSeries != null) return
         if (section !in CATEGORY_SECTIONS && section != Section.HOME) return
         sectionState(section).apply {
-            categoryId = currentCategory
+            if (section != Section.LIVE) categoryId = currentCategory
             scrollState = binding.contentGrid.layoutManager?.onSaveInstanceState()
             categoryScrollState = binding.categoryList.layoutManager?.onSaveInstanceState()
             focusedCardKey = focusedCardKey()
@@ -1500,7 +1638,7 @@ class MainActivity : AppCompatActivity() {
                 if (restoreScroll) state.scrollState?.let { binding.contentGrid.layoutManager?.onRestoreInstanceState(it) }
                 val focusKey = pendingContentFocusKey ?: if (binding.contentGrid.hasFocus()) focusedCardKey() else null
                 pendingContentFocusKey = null
-                if (focusKey != null && isTelevisionLayout()) restoreCardFocus(focusKey)
+                if (focusKey != null && isTelevisionLayout() && !tvNavigationExpanded) restoreCardFocus(focusKey)
                 if (channelBrowser) {
                     applyLiveChannelBrowserLayout()
                     val selected = liveChannelSelection?.let { active ->
@@ -1519,9 +1657,6 @@ class MainActivity : AppCompatActivity() {
                 binding.contentGrid.postOnAnimation { revealDestination() }
             } else revealDestination()
         }
-        if (section in CATEGORY_SECTIONS && isTelevisionLayout()) {
-            binding.screenSubtitle.text = "${store.selected()?.name.orEmpty()}  •  ${getString(R.string.tv_content_hint)}"
-        }
     }
 
     private fun focusedCardKey(): String? {
@@ -1535,6 +1670,10 @@ class MainActivity : AppCompatActivity() {
         val position = key?.let { requested ->
             catalogAdapter.currentItems.indexOfFirst { "${it.kind}:${it.id}" == requested }.takeIf { it >= 0 }
         } ?: 0
+        if (isTelevisionLayout() && section == Section.MOVIES) {
+            requestRecyclerItemFocus(binding.contentGrid, position)
+            return
+        }
         binding.contentGrid.scrollToPosition(position)
         binding.contentGrid.post {
             binding.contentGrid.findViewHolderForAdapterPosition(position)?.itemView?.requestFocus()
@@ -1544,6 +1683,19 @@ class MainActivity : AppCompatActivity() {
 
     private fun baseCategories(providerCategories: List<XtreamCategory>, playlistId: String): List<XtreamCategory> {
         return displayedCategoryList(providerCategories, store.hiddenCategories(playlistId))
+    }
+
+    private suspend fun liveCategories(playlist: SavedPlaylist, provider: List<XtreamCategory>): List<XtreamCategory> {
+        val kind = Section.LIVE.cardKind
+        val complete = store.catalogComplete(playlist.id, kind, null)
+        val nonEmpty = if (complete) {
+            runCatching { cache.nonEmptyCategoryIds(playlist.id, kind) }
+                .onFailure { if (it is CancellationException) throw it }
+                .getOrDefault(emptySet())
+        } else emptySet()
+        // An empty index provides no evidence for hiding individual provider categories.
+        val available = availableCategoriesInProviderOrder(provider, nonEmpty, complete && nonEmpty.isNotEmpty())
+        return baseCategories(available, playlist.id)
     }
 
     private suspend fun cachedPage(
@@ -1621,6 +1773,7 @@ class MainActivity : AppCompatActivity() {
         target: Section,
         force: Boolean,
         hadContent: Boolean,
+        loadedCategories: List<XtreamCategory>? = null,
     ) {
         if (target !in PAGED_SECTIONS) return
         // Interactive category work must never queue behind background count/index warm-up.
@@ -1632,7 +1785,10 @@ class MainActivity : AppCompatActivity() {
         }
         val persistedRefreshAt = store.catalogRefreshAt(playlist.id, target.cardKind, state.categoryId.takeUnless { it == "all" || it == "favorites" })
         state.lastRefreshAt = maxOf(state.lastRefreshAt, persistedRefreshAt)
-        if (!force && hadContent && System.currentTimeMillis() - state.lastRefreshAt < REFRESH_TTL_MS) return
+        if (!force && hadContent && System.currentTimeMillis() - state.lastRefreshAt < REFRESH_TTL_MS) {
+            if (isTelevisionLayout() && section == target) binding.screenSubtitle.text = playlist.name
+            return
+        }
         // TV-002: key refreshes by (target, categoryId, generation) so a category switch or a
         // top-level re-entry supersedes any stale in-flight refresh instead of being silently
         // swallowed by an unrelated active job (which left the UI stuck in a loading state).
@@ -1652,7 +1808,7 @@ class MainActivity : AppCompatActivity() {
         val job = lifecycleScope.launch {
             try {
                 catalogWork.interactive {
-                    refreshCatalog(playlist, target, refreshCategory, hadContent)
+                    refreshCatalog(playlist, target, refreshCategory, hadContent, loadedCategories)
                 }
             } catch (_: CancellationException) {
                 return@launch
@@ -1684,17 +1840,20 @@ class MainActivity : AppCompatActivity() {
         target: Section,
         refreshCategory: String,
         hadContent: Boolean,
+        loadedCategories: List<XtreamCategory>? = null,
     ) {
         val refreshStarted = SystemClock.elapsedRealtime()
         val actualCategory = refreshCategory.takeUnless { it == "all" || it == "favorites" }
-        val providerCategories = api.categories(playlist.credentials, target.apiKind)
-        cache.saveCategories(playlist.id, target.cardKind, providerCategories)
+        val providerCategories = loadedCategories ?: api.categories(playlist.credentials, target.apiKind).also {
+            cache.saveCategories(playlist.id, target.cardKind, it)
+        }
         if (actualCategory == null) {
             store.markCatalogRefreshing(playlist.id, target.cardKind, null)
             updateContentCount(target, ContentCountState.Loading)
         }
         val state = sectionState(target)
-        state.categories = baseCategories(providerCategories, playlist.id)
+        state.categories = if (target == Section.LIVE) liveCategories(playlist, providerCategories)
+            else baseCategories(providerCategories, playlist.id)
         if (section == target && state.categoryId == refreshCategory) {
             categoriesAdapter.submit(state.categories, state.categoryId)
             store.selected()?.let { loadCategoryCounts(it, target) }
@@ -2553,7 +2712,10 @@ class MainActivity : AppCompatActivity() {
         if (!liveChannelBrowserOpen || !supportsLiveChannelBrowser()) return
         if (isTelevisionLayout()) collapseTvNavigationImmediately()
         val set = ConstraintSet().apply { clone(binding.root) }
-        val channelWidthDp = responsiveLiveChannelNavigationWidthDp(resources.configuration.screenWidthDp, isTelevisionLayout())
+        val channelWidthDp = responsiveLiveChannelNavigationWidthDp(
+            if (isTelevisionLayout()) originalWidthDp else resources.configuration.screenWidthDp,
+            isTelevisionLayout(),
+        )
         set.constrainWidth(R.id.content_grid, dp(channelWidthDp))
         set.clear(R.id.content_grid, ConstraintSet.END)
         set.connect(R.id.content_grid, ConstraintSet.START, R.id.category_bar, ConstraintSet.END)
@@ -2991,37 +3153,50 @@ class MainActivity : AppCompatActivity() {
         detailJob = lifecycleScope.launch {
             runCatching { api.movieInfo(playlist.credentials, card.id) }.onSuccess { movie ->
                 if (section !in setOf(Section.MOVIES, Section.SEARCH, Section.FAVORITES) || store.selected()?.id != playlist.id) return@onSuccess
-                hideState()
-                val message = listOfNotNull(
-                    listOfNotNull(movie.releaseDate ?: movie.year, movie.rating?.let { "★ $it" }, movie.duration).joinToString("  •  ").takeIf(String::isNotBlank),
-                    movie.genre?.let { "Genre  $it" },
-                    movie.director?.let { "Director  $it" },
-                    listOfNotNull(movie.language?.let { "Language  $it" }, movie.country?.let { "Country  $it" }).joinToString("  •  ").takeIf(String::isNotBlank),
-                    movie.plot,
-                ).joinToString("\n\n")
-                val builder = AlertDialog.Builder(this@MainActivity).setTitle(movie.name)
-                builder.setView(contentDetailsView(card.copy(imageUrl = movie.imageUrl ?: card.imageUrl), message, movie.backdropUrl, movie.castMembers))
-                builder
-                    .setPositiveButton("Play") { _, _ ->
-                        play(
-                            card.copy(
-                                extension = movie.extension,
-                                externalSubtitles = movie.subtitles.mapNotNull { it.toExternalSubtitle() },
-                            ),
-                            false,
-                        )
-                    }
-                    .setNeutralButton(if (movie.trailer.isNullOrBlank()) "Favorite" else "Trailer") { _, _ ->
-                        movie.trailer?.takeIf { it.isNotBlank() }?.let(::openTrailer) ?: run {
-                            toggleCardFavourite(playlist, card)
-                        }
-                    }.setNegativeButton("Close", null).showCrown()
+                showMovieDetails(playlist, card, movie)
             }.onFailure { error ->
                 if (error !is CancellationException && section in setOf(Section.MOVIES, Section.SEARCH, Section.FAVORITES)) {
                     showOperationFailure(error) { showMovie(card) }
                 }
             }
         }
+    }
+
+    private fun showMovieDetails(playlist: SavedPlaylist, card: CatalogCard, movie: XtreamItem) {
+        hideState()
+        val message = listOfNotNull(
+            listOfNotNull(movie.releaseDate ?: movie.year, movie.rating?.let { "★ $it" }, movie.duration).joinToString("  •  ").takeIf(String::isNotBlank),
+            movie.genre?.let { "Genre  $it" },
+            movie.director?.let { "Director  $it" },
+            listOfNotNull(movie.language?.let { "Language  $it" }, movie.country?.let { "Country  $it" }).joinToString("  •  ").takeIf(String::isNotBlank),
+            movie.plot,
+        ).joinToString("\n\n")
+        val builder = AlertDialog.Builder(this@MainActivity).setTitle(movie.name)
+        if (isTelevisionLayout() && section == Section.MOVIES) {
+            val key = "${card.kind}:${card.id}"
+            pendingContentFocusKey = null
+            builder.setOnDismissListener {
+                if (!isFinishing && !isDestroyed && section == Section.MOVIES &&
+                    store.selected()?.id == playlist.id && !binding.sideNav.hasFocus()
+                ) restoreCardFocus(key)
+            }
+        }
+        builder.setView(contentDetailsView(card.copy(imageUrl = movie.imageUrl ?: card.imageUrl), message, movie.backdropUrl, movie.castMembers))
+        builder
+            .setPositiveButton("Play") { _, _ ->
+                play(
+                    card.copy(
+                        extension = movie.extension,
+                        externalSubtitles = movie.subtitles.mapNotNull { it.toExternalSubtitle() },
+                    ),
+                    false,
+                )
+            }
+            .setNeutralButton(if (movie.trailer.isNullOrBlank()) "Favorite" else "Trailer") { _, _ ->
+                movie.trailer?.takeIf { it.isNotBlank() }?.let(::openTrailer) ?: run {
+                    toggleCardFavourite(playlist, card)
+                }
+            }.setNegativeButton("Close", null).showCrown()
     }
 
     private fun showSeries(card: CatalogCard) {
@@ -3672,6 +3847,7 @@ class MainActivity : AppCompatActivity() {
         binding.topBar.isVisible = false
         binding.actionMore.isVisible = false
         binding.sideNav.isVisible = false
+        binding.homeFooter.isVisible = false
         binding.searchRow.isVisible = false
         setCategoryNavigationVisible(false)
         binding.contentGrid.isVisible = false
@@ -3945,7 +4121,7 @@ class MainActivity : AppCompatActivity() {
             "Restore hidden categories",
             "Share usage and playback error  •  ${when { !analytics.isConfigured -> "Unavailable"; analytics.isEnabled -> "On"; else -> "Off" }}",
             getString(R.string.app_layout_setting, getString(layoutSelection.preference.labelResource)),
-        )
+        ) + if (isTelevisionLayout()) arrayOf(getString(R.string.tv_appearance)) else emptyArray()
         AlertDialog.Builder(this).setTitle("Settings").setItems(labels) { _, which ->
             when (which) {
                 0 -> showPlayerChoice()
@@ -3959,8 +4135,39 @@ class MainActivity : AppCompatActivity() {
                 }
                 5 -> showUsageAnalyticsChoice()
                 6 -> showLayoutChoice()
+                7 -> showTvAppearance()
             }
         }.setNegativeButton("Close", null).showCrown(preferredButton = null)
+    }
+
+    private fun showTvAppearance() {
+        val scale = TvUiScale.read(this)
+        val label = getString(R.string.tv_ui_scale_current, (scale * 100).roundToInt())
+        AlertDialog.Builder(this)
+            .setTitle(R.string.tv_appearance)
+            .setItems(arrayOf(label)) { _, _ -> showTvScaleChoice(scale) }
+            .setNegativeButton(R.string.back, null)
+            .showCrown(preferredButton = null)
+    }
+
+    private fun showTvScaleChoice(current: Float) {
+        val selected = TvUiScale.options.indexOf(current)
+        val names = resources.getStringArray(R.array.tv_ui_scale_names)
+        val labels = TvUiScale.options.mapIndexed { index, scale ->
+            getString(R.string.tv_ui_scale_option, names[index], (scale * 100).roundToInt())
+        }.toTypedArray()
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.tv_ui_scale)
+            .setSingleChoiceItems(labels, selected) { choice, which ->
+                choice.dismiss()
+                if (which != selected) {
+                    TvUiScale.save(this, TvUiScale.options[which])
+                    recreate()
+                }
+            }
+            .setNegativeButton(R.string.back, null)
+            .showCrown(preferredButton = null)
+        dialog.listView.setSelection(selected)
     }
 
     private fun showLayoutChoice() {
@@ -4195,31 +4402,15 @@ class MainActivity : AppCompatActivity() {
                 // health/quality ranking — ranking stays proportional to visible candidates.
                 val visibleState = sectionState(Section.LIVE)
                 val visibleCards = visibleState.cards
-                val nonEmpty = withContext(Dispatchers.Default) {
-                    cache.nonEmptyCategoryIds(playlist.id, Section.LIVE.cardKind)
-                }
                 val sampleCards = withContext(Dispatchers.Default) {
                     cache.categorySamples(playlist.id, Section.LIVE.cardKind, perCategory = 8)
                         .map { it.toCard(Section.LIVE.cardKind, favorites) }
                 }
-                val displayed = withContext(Dispatchers.Default) {
-                    displayedCategoryList(
-                        availableCategoriesInProviderOrder(
-                            providerCategories,
-                            nonEmpty,
-                            store.catalogComplete(playlist.id, Section.LIVE.cardKind, null),
-                        ),
-                        store.hiddenCategories(playlist.id),
-                    )
-                }
+                val displayed = liveCategories(playlist, providerCategories)
                 val state = sectionState(Section.LIVE)
+                if (state !== visibleState || state.categoryId.isEmpty()) return@repeatOnLifecycle
+                // Ranking refreshes the rows only. It must never change the user's channel scope.
                 state.categories = displayed
-                if (
-                    !state.categoryId.startsWith(CUSTOM_GROUP_CATEGORY_PREFIX) &&
-                    state.categories.none { it.id == state.categoryId }
-                ) {
-                    state.categoryId = "all"
-                }
                 if (section == Section.LIVE) {
                     currentCategory = state.categoryId
                     categoriesAdapter.submit(displayed, currentCategory)
@@ -4284,7 +4475,9 @@ class MainActivity : AppCompatActivity() {
                 section != Section.HOME && section != Section.SEARCH && !isFeatureRoot(),
         )
         binding.contentGrid.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-        if (action && isTelevisionLayout()) binding.stateAction.post { binding.stateAction.requestFocus() }
+        if (action && isTelevisionLayout()) binding.stateAction.post {
+            if (!binding.sideNav.hasFocus()) binding.stateAction.requestFocus()
+        }
     }
     private fun hideState() {
         binding.statePanel.isVisible = false
@@ -4297,6 +4490,7 @@ class MainActivity : AppCompatActivity() {
         binding.categoryBar.isVisible = visible
         val nested = nestedSeries != null
         binding.categorySearchBox.isVisible = visible && !nested && section in PAGED_SECTIONS
+        if (isTelevisionLayout()) findViewById<View>(R.id.category_jumps).isVisible = binding.categorySearchBox.isVisible
         if (binding.categorySearchBox.isVisible) syncCategorySearchBox()
         binding.categoryMenuButton.isVisible = visible && section in CATEGORY_SECTIONS && (!isTelevisionLayout() || nested)
         binding.root.findViewById<TextView>(R.id.category_panel_title)?.text =
@@ -4515,19 +4709,22 @@ class MainActivity : AppCompatActivity() {
             (screenWidthDp * if (television) 0.22f else 0.30f).roundToInt()
                 .coerceIn(if (television) 220 else 200, if (television) 300 else 260)
 
-        internal fun useVerticalLiveChannelActions(screenWidthDp: Int, television: Boolean): Boolean {
-            val reservedNavigation = responsiveLiveChannelNavigationWidthDp(screenWidthDp, television) +
+        internal fun useVerticalLiveChannelActions(screenWidthDp: Int, television: Boolean, originalWidthDp: Int = screenWidthDp): Boolean {
+            val railViewport = if (television) originalWidthDp else screenWidthDp
+            val reservedNavigation = responsiveLiveChannelNavigationWidthDp(railViewport, television) +
                 if (television) {
                     TV_SAFE_AREA_START_DP + TV_NAV_COLLAPSED_WIDTH_DP +
-                        responsiveTvCategoryNavigationWidthDp(screenWidthDp)
+                        responsiveTvCategoryNavigationWidthDp(railViewport)
                 } else 0
             return screenWidthDp - reservedNavigation < LIVE_ACTIONS_HORIZONTAL_MIN_WIDTH_DP
         }
 
-        internal fun responsiveTvContentColumnCount(screenWidthDp: Int): Int {
+        internal fun responsiveTvContentColumnCount(screenWidthDp: Int, originalWidthDp: Int = screenWidthDp): Int {
             val available = screenWidthDp - TV_SAFE_AREA_START_DP - TV_NAV_COLLAPSED_WIDTH_DP -
-                responsiveTvCategoryNavigationWidthDp(screenWidthDp) - 60
-            return (available.toFloat() / TV_CONTENT_MIN_CARD_WIDTH_DP).roundToInt().coerceIn(2, 5)
+                responsiveTvCategoryNavigationWidthDp(originalWidthDp) - 60
+            // Let the existing five-column limit grow in proportion to the extra viewport.
+            val maxColumns = kotlin.math.ceil(5.0 * screenWidthDp / originalWidthDp.coerceAtLeast(1)).toInt().coerceAtLeast(5)
+            return (available.toFloat() / TV_CONTENT_MIN_CARD_WIDTH_DP).roundToInt().coerceIn(2, maxColumns)
         }
     }
 }

@@ -1,5 +1,8 @@
 package uk.crownmedia.app
 
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.res.Configuration
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -30,6 +33,37 @@ class DeviceClassTest {
         assertEquals(R.layout.activity_main, DeviceClass.PHONE.defaultLayout().startupLayoutResource())
         assertEquals(R.layout.activity_main, DeviceClass.TABLET.defaultLayout().startupLayoutResource())
         assertEquals(R.layout.activity_main_television, DeviceClass.TELEVISION.defaultLayout().startupLayoutResource())
+    }
+
+    @Test
+    fun deviceDetectionDuringAttachmentDoesNotQuerySystemServices() {
+        assertEquals(DeviceClass.PHONE, detectionContext(Configuration.UI_MODE_TYPE_NORMAL, 411).deviceClass())
+        assertEquals(DeviceClass.TABLET, detectionContext(Configuration.UI_MODE_TYPE_NORMAL, 600).deviceClass())
+        assertEquals(DeviceClass.TELEVISION, detectionContext(Configuration.UI_MODE_TYPE_TELEVISION, 960).deviceClass())
+    }
+
+    @Test
+    fun nightModeDoesNotChangeDeviceClassification() {
+        assertEquals(
+            DeviceClass.TELEVISION,
+            detectionContext(Configuration.UI_MODE_TYPE_TELEVISION or Configuration.UI_MODE_NIGHT_YES, 960).deviceClass(),
+        )
+        assertEquals(
+            DeviceClass.PHONE,
+            detectionContext(Configuration.UI_MODE_TYPE_NORMAL or Configuration.UI_MODE_NIGHT_YES, 599).deviceClass(),
+        )
+    }
+
+    private fun detectionContext(mode: Int, width: Int): Context {
+        val application = RuntimeEnvironment.getApplication()
+        val configuration = Configuration(application.resources.configuration).apply {
+            uiMode = mode
+            smallestScreenWidthDp = width
+        }
+        return object : ContextWrapper(application.createConfigurationContext(configuration)) {
+            override fun getSystemService(name: String): Any? =
+                error("Device detection must work before display-dependent services are available")
+        }
     }
 
     @Test
